@@ -64,7 +64,7 @@
             " in %s: " fmt "\n", __func__, ## __VA_ARGS__); \
     } while (0)
 
-static uint8_t get_device_index(NvmeCtrl* ctrl);
+static bool get_device_info(NvmeCtrl* ctrl, uint8_t* o_device_index, uint32_t* o_nsid);
 
 static void nvme_process_sq(void *opaque);
 
@@ -592,15 +592,17 @@ static uint16_t nvme_ftl_store(NvmeCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     };
 
     ftl_ret_val ftl_ret = 0;
-    if (!lookup_object(object.object_id)) {
-        uint8_t device_index = get_device_index(n);
-        if (INVALID_DEVICE_INDEX == device_index)
-        {
-            printf("Failed to get device index\n");
-            return NVME_FTL_API_FAILED;
-        }
+    uint8_t device_index = 0;
+    uint32_t nsid = 0;
 
-        ftl_ret = FTL_OBJ_CREATE(device_index, object, value_size);
+    if (!get_device_info(n, &device_index, &nsid))
+    {
+        printf("Failed to get device info\n");
+        return NVME_FTL_API_FAILED;
+    }
+
+    if (!lookup_object(device_index, nsid, object.object_id)) {
+        ftl_ret = FTL_OBJ_CREATE(device_index, nsid, object, value_size);
         if (ftl_ret != FTL_SUCCESS) {
             if (value_size > 0) g_free(data);
             printf("Failed to create object\n");
@@ -609,14 +611,7 @@ static uint16_t nvme_ftl_store(NvmeCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     }
 
     if (value_size > 0) {
-        uint8_t device_index = get_device_index(n);
-        if (INVALID_DEVICE_INDEX == device_index)
-        {
-            printf("Failed to get device index\n");
-            return NVME_FTL_API_FAILED;
-        }
-
-        ftl_ret = FTL_OBJ_WRITE(device_index, object, data, 0 /* offest */, value_size);
+        ftl_ret = FTL_OBJ_WRITE(device_index, nsid, object, data, 0 /* offest */, value_size);
         g_free(data);
         if (ftl_ret != FTL_SUCCESS) {
             printf("Failed to write object using FTP API.\n");
@@ -648,7 +643,16 @@ static uint16_t nvme_ftl_retreive(NvmeCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         .partition_id = PARTITION_PID_LB
     };
 
-    stored_object *found_object = lookup_object(object.object_id);
+    uint8_t device_index = 0;
+    uint32_t nsid = 0;
+
+    if (!get_device_info(n, &device_index, &nsid))
+    {
+        printf("Failed to get device info\n");
+        return NVME_FTL_API_FAILED;
+    }
+
+    stored_object *found_object = lookup_object(device_index, nsid, object.object_id);
     if (!found_object) {
         printf("failed to find object using FTL call.\n");
         return NVME_FTL_API_FAILED;
@@ -665,14 +669,7 @@ static uint16_t nvme_ftl_retreive(NvmeCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         return NVME_SYSTEM_ERROR;
     }
 
-    uint8_t device_index = get_device_index(n);
-    if (INVALID_DEVICE_INDEX == device_index)
-    {
-        printf("Failed to get device index\n");
-        return NVME_FTL_API_FAILED;
-    }
-
-    ftl_ret_val ftl_ret = FTL_OBJ_READ(device_index, object, data, 0 /* offest */, &read_size);
+    ftl_ret_val ftl_ret = FTL_OBJ_READ(device_index, nsid, object, data, 0 /* offest */, &read_size);
     if (ftl_ret != FTL_SUCCESS) {
         g_free(data);
         printf("Failed to read object using FTP API.\n");
@@ -713,14 +710,16 @@ static uint16_t nvme_ftl_delete(NvmeCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         .partition_id = PARTITION_PID_LB
     };
 
-    uint8_t device_index = get_device_index(n);
-    if (INVALID_DEVICE_INDEX == device_index)
+    uint8_t device_index = 0;
+    uint32_t nsid = 0;
+
+    if (!get_device_info(n, &device_index, &nsid))
     {
-        printf("Failed to get device index\n");
+        printf("Failed to get device info\n");
         return NVME_FTL_API_FAILED;
     }
 
-    FTL_OBJ_DELETE(device_index, object);
+    FTL_OBJ_DELETE(device_index, nsid, object);
 
     return NVME_SUCCESS;
 }
@@ -806,7 +805,16 @@ static uint16_t nvme_ftl_exist(NvmeCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
         .partition_id = PARTITION_PID_LB
     };
 
-    if (!lookup_object(object.object_id))
+    uint8_t device_index = 0;
+    uint32_t nsid = 0;
+
+    if (!get_device_info(n, &device_index, &nsid))
+    {
+        printf("Failed to get device info\n");
+        return NVME_FTL_API_FAILED;
+    }
+
+    if (!lookup_object(device_index, nsid, object.object_id))
         req->cqe.result = NVME_KEY_DOES_NOT_EXIST;
     else
         req->cqe.result = 0;
@@ -2089,38 +2097,37 @@ static void nvme_instance_init(Object *obj)
     device_add_bootindex_property(obj, &s->conf.bootindex,
                                   "bootindex", "/namespace@1,0",
                                   DEVICE(obj), &error_abort);
-
-    INIT_OBJ_STRATEGY();
 }
 
 static void nvme_class_finalize(ObjectClass *obj, void *data)
 {
     // NvmeCtrl *s = NVME(obj); // Might be used later
-
-    TERM_OBJ_STRATEGY();
 }
 
-static uint8_t get_device_index(NvmeCtrl* ctrl)
+static bool get_device_info(NvmeCtrl* ctrl, uint8_t* o_device_index, uint32_t* o_nsid)
 {
     BlockBackend *blk = ctrl->conf.blk;
     if (NULL == blk)
     {
-        return INVALID_DEVICE_INDEX;
+        return false;
     }
 
     BlockDriverState *bs = blk_bs(blk);
     if (NULL == bs)
     {
-        return INVALID_DEVICE_INDEX;
+        return false;
     }
 
     BDRVVSSIMState *s = bs->opaque;
     if (NULL == s)
     {
-        return INVALID_DEVICE_INDEX;
+        return false;
     }
 
-    return s->device_index;
+    *o_device_index = s->device_index;
+    *o_nsid = s->nsid;
+
+    return true;
 }
 
 static const TypeInfo nvme_info = {
