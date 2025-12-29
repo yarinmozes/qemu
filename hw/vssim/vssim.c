@@ -3,7 +3,7 @@
  * Copyright 2017 The Open University of Israel
  *
  * Author:
- *   Shimi Gersner <gersner@gmail.com>
+ * Shimi Gersner <gersner@gmail.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to
@@ -24,18 +24,18 @@
  * IN THE SOFTWARE.
  */
 
- #include "qemu/osdep.h"
- #include "qemu/option.h"
- #include "qemu/cutils.h"
- #include "qemu/error-report.h"
- #include "qapi/qmp/qdict.h"
- #include "qapi/error.h"
- #include "block/block_int.h"
- #include "trace.h"
- #include "vssim.h"
+#include "qemu/osdep.h"
+#include "qemu/option.h"
+#include "qemu/cutils.h"
+#include "qemu/error-report.h"
+#include "qapi/qmp/qdict.h"
+#include "qapi/error.h"
+#include "block/block_int.h"
+#include "trace.h"
+#include "vssim.h"
 
- #include "simulator/vssim_config_manager.h"
- #include "simulator/ftl_sect_strategy.h"
+#include "simulator/vssim_config_manager.h"
+#include "simulator/ftl_sect_strategy.h"
 
 #define VSSIM_FILE_EXTENSION                  (".vssim")
 #define VSSIM_FILE_EXTENSION_CHARACTER_LENGTH (sizeof(VSSIM_FILE_EXTENSION)-1)
@@ -48,7 +48,9 @@
 #define VSSIM_NAMESPACE_INDEX                 ("namespace_index")
 
 static bool g_configuration_read = false;
-static uint32_t g_open_namespace[UINT8_MAX] = {0, };
+
+/* FIX: Increased array size to 256 to support all possible uint8_t values (0-255) */
+static uint32_t g_open_namespace[UINT8_MAX + 1] = {0, };
 
 static QemuOptsList runtime_opts = {
     .name = "vssim",
@@ -96,7 +98,9 @@ static int vssim_open(BlockDriverState* bs, QDict* dict, int flags, Error **errp
     s->size = qemu_opt_get_size(opts, BLOCK_OPT_SIZE, VSSIM_DEFAULT_FILE_SIZE_IN_BYTES);
     s->simulator = qemu_opt_get_bool(opts, VSSIM_BLOCK_OPT_SIMULATOR, true);
     s->device_index = qemu_opt_get_number(opts, VSSIM_DEVICE_INDEX, 0);
-    s->nsid = qemu_opt_get_number(opts, "nsid", 0);
+    
+    /* FIX: Use the constant VSSIM_NAMESPACE_INDEX instead of hardcoded string "nsid" */
+    s->nsid = qemu_opt_get_number(opts, VSSIM_NAMESPACE_INDEX, 0);
 
     qemu_opts_del(opts);
 

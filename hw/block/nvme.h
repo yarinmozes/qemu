@@ -87,7 +87,7 @@ typedef struct NvmeCtrl {
     uint16_t    cqe_size;
     uint16_t    sqe_size;
     uint32_t    reg_size;
-    uint32_t    num_namespaces;
+    uint32_t    num_namespaces; /* Configurable number of namespaces */
     uint32_t    num_queues;
     uint32_t    max_q_ents;
     uint64_t    ns_size;
