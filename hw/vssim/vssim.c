@@ -3,7 +3,7 @@
  * Copyright 2017 The Open University of Israel
  *
  * Author:
- *   Shimi Gersner <gersner@gmail.com>
+ * Shimi Gersner <gersner@gmail.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to
@@ -24,18 +24,19 @@
  * IN THE SOFTWARE.
  */
 
- #include "qemu/osdep.h"
- #include "qemu/option.h"
- #include "qemu/cutils.h"
- #include "qemu/error-report.h"
- #include "qapi/qmp/qdict.h"
- #include "qapi/error.h"
- #include "block/block_int.h"
- #include "trace.h"
- #include "vssim.h"
+#include "qemu/osdep.h"
+#include "qemu/option.h"
+#include "qemu/cutils.h"
+#include "qemu/error-report.h"
+#include "qapi/qmp/qdict.h"
+#include "qapi/error.h"
+#include "block/block_int.h"
+#include "trace.h"
+#include "vssim.h"
 
- #include "simulator/vssim_config_manager.h"
- #include "simulator/ftl_sect_strategy.h"
+#include "simulator/vssim_config_manager.h"
+#include "simulator/ftl_sect_strategy.h"
+#include "simulator/ftl_obj_strategy.h" // <--- Added include
 
 #define VSSIM_FILE_EXTENSION                  (".vssim")
 #define VSSIM_FILE_EXTENSION_CHARACTER_LENGTH (sizeof(VSSIM_FILE_EXTENSION)-1)
@@ -45,8 +46,12 @@
 #define VSSIM_BLOCK_OPT_SIMULATOR             ("simulator")
 
 #define VSSIM_DEVICE_INDEX                    ("device_index")
+#define VSSIM_NAMESPACE_INDEX                 ("namespace_index")
 
 static bool g_configuration_read = false;
+
+// Global reference counter for devices to ensure single initialization
+static uint8_t g_device_refcount[256] = {0};
 
 static QemuOptsList runtime_opts = {
     .name = "vssim",
@@ -67,38 +72,53 @@ static QemuOptsList runtime_opts = {
             .type = QEMU_OPT_NUMBER,
             .help = "The index of the device in the configuration"
         },
+        {
+            .name = VSSIM_NAMESPACE_INDEX,
+            .type = QEMU_OPT_NUMBER,
+            .help = "The namespace index within the device"
+        },
         { /* end of list */ }
     },
 };
 
-static int vssim_open(BlockDriverState* bs, QDict* dict, int flags,
+static int vssim_open(BlockDriverState *bs, QDict *options, int flags,
                       Error **errp)
 {
     BDRVVSSIMState *s = bs->opaque;
     QemuOpts *opts = NULL;
-    trace_vssim_open(bs);
-
+    Error *local_err = NULL;
+    
     if (!g_configuration_read) {
         INIT_SSD_CONFIG();
         g_configuration_read = true;
     }
 
-    // Prase the drive options
     opts = qemu_opts_create(&runtime_opts, NULL, 0, &error_abort);
-    qemu_opts_absorb_qdict(opts, dict, &error_abort);
-    s->size = qemu_opt_get_size(opts, BLOCK_OPT_SIZE,
-                                VSSIM_DEFAULT_FILE_SIZE_IN_BYTES);
+    qemu_opts_absorb_qdict(opts, options, &local_err);
+    if (local_err) {
+        error_propagate(errp, local_err);
+        qemu_opts_del(opts);
+        return -EINVAL;
+    }
+
+    s->size = qemu_opt_get_size(opts, BLOCK_OPT_SIZE, VSSIM_DEFAULT_FILE_SIZE_IN_BYTES);
     s->simulator = qemu_opt_get_bool(opts, VSSIM_BLOCK_OPT_SIMULATOR, true);
     s->device_index = qemu_opt_get_number(opts, VSSIM_DEVICE_INDEX, 0);
+    s->namespace_index = qemu_opt_get_number(opts, VSSIM_NAMESPACE_INDEX, 0);
+    
     qemu_opts_del(opts);
 
     // Allocate the memory
     s->memory = qemu_blockalign0(bs, s->size);
 
-    // Initialize FTL and logger
+    // Initialize FTL and logger (Only if first reference!)
     if (s->simulator) {
-        FTL_INIT(s->device_index);
-        INIT_LOG_MANAGER(s->device_index);
+        if (g_device_refcount[s->device_index] == 0) {
+            FTL_INIT(s->device_index);        // Init Sector Strategy
+            INIT_OBJ_STRATEGY(s->device_index); // Init Object Strategy <--- Added!
+            INIT_LOG_MANAGER(s->device_index);
+        }
+        g_device_refcount[s->device_index]++;
     }
 
     trace_vssim_initialized(bs, s->size, s->memory);
@@ -111,20 +131,27 @@ static void vssim_close(BlockDriverState *bs)
     BDRVVSSIMState *s = bs->opaque;
     trace_vssim_close(bs);
 
-    // Destruct FTL
+    // Destruct FTL (Only if last reference!)
     if (s->simulator) {
-        TERM_LOG_MANAGER(s->device_index);
-        FTL_TERM(s->device_index);
+        if (g_device_refcount[s->device_index] > 0) {
+            g_device_refcount[s->device_index]--;
+        }
+        if (g_device_refcount[s->device_index] == 0) {
+            TERM_LOG_MANAGER(s->device_index);
+            TERM_OBJ_STRATEGY(s->device_index); // Term Object Strategy <--- Added!
+            FTL_TERM(s->device_index);
+        }
     }
 
     // Clear memory
-    if (NULL != s->memory) {
+    if (s->memory) {
         qemu_vfree(s->memory);
     }
 }
 
 static int coroutine_fn vssim_co_preadv(BlockDriverState *bs, uint64_t offset,
-        uint64_t bytes, QEMUIOVector *qiov, int flags)
+                                      uint64_t bytes, QEMUIOVector *qiov,
+                                      int flags)
 {
     BDRVVSSIMState *s = bs->opaque;
     trace_vssim_read(bs, offset, bytes);
@@ -134,14 +161,20 @@ static int coroutine_fn vssim_co_preadv(BlockDriverState *bs, uint64_t offset,
 
     // Pass write to simulator
     if (s->simulator) {
-        FTL_READ_SECT(s->device_index, offset / GET_SECTOR_SIZE(s->device_index), bytes/GET_SECTOR_SIZE(s->device_index), NULL);
+        uint32_t sector_size = GET_SECTOR_SIZE(s->device_index);
+        if (sector_size > 0) {
+             FTL_READ_SECT(s->device_index, s->namespace_index, 
+                           offset / sector_size, 
+                           bytes / sector_size, NULL);
+        }
     }
 
     return 0;
 }
 
 static int coroutine_fn vssim_co_pwritev(BlockDriverState *bs, uint64_t offset,
-        uint64_t bytes, QEMUIOVector *qiov, int flags)
+                                       uint64_t bytes, QEMUIOVector *qiov,
+                                       int flags)
 {
     BDRVVSSIMState *s = bs->opaque;
     trace_vssim_write(bs, offset, bytes);
@@ -151,7 +184,12 @@ static int coroutine_fn vssim_co_pwritev(BlockDriverState *bs, uint64_t offset,
 
     // Pass write to simulator
     if (s->simulator) {
-        FTL_WRITE_SECT(s->device_index, offset / GET_SECTOR_SIZE(s->device_index), bytes/GET_SECTOR_SIZE(s->device_index), NULL);
+        uint32_t sector_size = GET_SECTOR_SIZE(s->device_index);
+        if (sector_size > 0) {
+            FTL_WRITE_SECT(s->device_index, s->namespace_index, 
+                           offset / sector_size, 
+                           bytes / sector_size, NULL);
+        }
     }
 
     return 0;
@@ -167,12 +205,11 @@ BlockDriver bdrv_vssim = {
     .format_name            = "vssim",
     .instance_size          = sizeof(BDRVVSSIMState),
     .bdrv_open              = vssim_open,
-    .bdrv_co_preadv         = vssim_co_preadv,
-    .bdrv_co_pwritev        = vssim_co_pwritev,
     .bdrv_close             = vssim_close,
     .bdrv_getlength         = vssim_getlength,
-    .bdrv_needs_filename    = false,
-    .has_variable_length    = false
+    .bdrv_co_preadv         = vssim_co_preadv,
+    .bdrv_co_pwritev        = vssim_co_pwritev,
+    .has_variable_length    = false,
 };
 
 static void bdrv_vssim_init(void)
